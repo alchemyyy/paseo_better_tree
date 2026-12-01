@@ -1,3 +1,4 @@
+import { type FSWatcher, watch } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
@@ -7,7 +8,8 @@ import { matchesTreeFilter, parseTreeFilter } from "../shared/tree-filter.ts";
 import { mapLimited } from "./file-work.ts";
 import { fileIconId } from "./file-icons.ts";
 import { runGitProcess } from "./git-process.ts";
-import { compareTreeEntries, HIDDEN_NAMES, isRepositoryFolder, UNSEARCHED_FOLDERS } from "./tree.ts";
+import { acquireRepositoryIgnores, releaseRepositoryIgnores, type RepositoryIgnores } from "./ignore-checker.ts";
+import { compareTreeEntries, findTopLevel, HIDDEN_NAMES, isRepositoryFolder, UNSEARCHED_FOLDERS } from "./tree.ts";
 
 // Listing must not take index.lock away from the user's own git commands
 const GIT_ENVIRONMENT = { ...process.env, GIT_OPTIONAL_LOCKS: "0" };
@@ -21,8 +23,13 @@ export const MAX_LISTED_MATCHES = 1000;
 // shortcut: bounds one listing's entries and walking time, raise if large folders come back incomplete
 const MAX_ENTRIES = 200_000;
 const WALK_BUDGET_MS = 4000;
-/** A listing answers the searches that follow it this soon, so typing a filter lists the tree once */
-const LISTING_TTL_MS = 2000;
+// A root's listing stays until a watcher on the root sees an entry come, go, or move that the
+// listing could hold; searches then list it again. Idle roots stop being watched
+// shortcut: raise if reopening a filtered tree after a pause lists it again too often
+const SEARCH_IDLE_MS = 120_000;
+const SWEEP_INTERVAL_MS = 30_000;
+/** A listing of a root no watcher covers answers only the searches that follow it this soon, so typing lists it once */
+const UNWATCHED_LISTING_TTL_MS = 2000;
 
 /** "unknown" is a link, resolved with stat once it is listed */
 type EntryKind = "file" | "directory" | "unknown";
@@ -36,6 +43,8 @@ interface Listing {
   lowerPaths: string[] | null;
   /** Listing stopped early: too many entries, or too slow */
   incomplete: boolean;
+  /** Prefixes under the root of the folders git listed, each a repository's top level or the root */
+  repositories: string[];
 }
 
 interface ListingBuild {
@@ -122,6 +131,7 @@ async function addRepository(build: ListingBuild, directory: string, prefix: str
   } catch {
     return false;
   }
+  build.listing.repositories.push(prefix);
   const [staged = "", changes = ""] = output;
   const untracked: string[] = [];
   const deleted = new Set<string>();
@@ -211,41 +221,215 @@ async function addWalk(build: ListingBuild, directory: string, prefix: string): 
  * .gitignore applies; anything else is walked, each repository met on the way listing through git
  */
 async function listTree(root: string): Promise<Listing> {
+  listingsBuilt++;
   const build: ListingBuild = {
-    listing: { paths: [], kinds: [], lowerPaths: null, incomplete: false },
+    listing: { paths: [], kinds: [], lowerPaths: null, incomplete: false, repositories: [] },
     folders: new Set(),
     deadline: Date.now() + WALK_BUDGET_MS,
   };
   // Git lists nothing for an ignored folder or a repository without files; those are walked
   const listedByGit = await addRepository(build, root, "");
-  if (!listedByGit || build.listing.paths.length === 0) await addWalk(build, root, "");
+  if (!listedByGit || build.listing.paths.length === 0) {
+    // The walk lists what git would not, so git's ignore rules no longer describe the root
+    build.listing.repositories = [];
+    await addWalk(build, root, "");
+  }
   return build.listing;
 }
 
-interface CachedListing {
-  listing: Promise<Listing>;
+let listingsBuilt = 0;
+
+/** Listings built since the plugin started; tests read it to tell a cached answer from a new listing */
+export function searchListingsBuilt(): number {
+  return listingsBuilt;
 }
 
-const listings = new Map<string, CachedListing>();
+/** A repository a listing used, with what git ignores in it */
+interface ListedRepository {
+  /** Its folder under the search root, forward slashes; "" for the root */
+  prefix: string;
+  /** The search root's folder under the repository's top level, when the root is inside it; "" otherwise */
+  inner: string;
+  ignores: RepositoryIgnores;
+}
 
-/** The root's listing, shared by searches that start while it is fresh */
-function cachedListing(root: string): Promise<Listing> {
-  const key = process.platform === "win32" ? root.toLowerCase() : root;
-  const cached = listings.get(key);
-  if (cached) return cached.listing;
-  const entry: CachedListing = { listing: listTree(root) };
-  listings.set(key, entry);
+interface RootListing {
+  listing: Promise<Listing>;
+  /** Set once the listing is built, longest prefix first */
+  repositories: ListedRepository[] | null;
+  /** Entries that came, went, or moved while the listing was built, checked once it is */
+  queued: string[];
+}
+
+interface SearchRoot {
+  /** Null when the root could not be watched; its listing then expires on its own */
+  watcher: FSWatcher | null;
+  current: RootListing | null;
+  lastSearched: number;
+}
+
+const searchRoots = new Map<string, SearchRoot>();
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+
+function dropListing(root: SearchRoot): void {
+  const { current } = root;
+  if (!current) return;
+  root.current = null;
+  for (const repository of current.repositories ?? []) releaseRepositoryIgnores(repository.ignores);
+}
+
+function closeSearchRoot(key: string, root: SearchRoot): void {
+  root.watcher?.close();
+  root.watcher = null;
+  dropListing(root);
+  if (searchRoots.get(key) === root) searchRoots.delete(key);
+}
+
+/** The repository holding `name` (forward slashes, under the root): the listed one with the longest prefix */
+function owningRepository(repositories: readonly ListedRepository[], name: string): ListedRepository | null {
+  return repositories.find(({ prefix }) => prefix === "" || name.startsWith(`${prefix}/`)) ?? null;
+}
+
+function pathInRepository(repository: ListedRepository, name: string): string {
+  return joinRelative(repository.inner, repository.prefix ? name.slice(repository.prefix.length + 1) : name);
+}
+
+/** Drops the listing unless git ignores `name`, which no listing holds; outside listed repositories everything counts */
+async function checkEntryChange(root: SearchRoot, current: RootListing, name: string): Promise<void> {
+  const repository = owningRepository(current.repositories ?? [], name);
+  const ignored = repository ? await repository.ignores.isIgnored(pathInRepository(repository, name)) : false;
+  if (!ignored && root.current === current) dropListing(root);
+}
+
+/** A `.gitignore` changed, or a `.git` came or went: what git lists may differ */
+async function checkRulesChange(root: SearchRoot, current: RootListing, name: string, gitignore: boolean): Promise<void> {
+  const repository = owningRepository(current.repositories ?? [], name);
+  if (repository) {
+    const relativePath = pathInRepository(repository, name);
+    if (gitignore) {
+      if (!(await repository.ignores.gitignoreChanged(relativePath))) return;
+    } else {
+      // A repository being deleted loses its `.git` first; its checker must let go of the folder
+      (await repository.ignores.locate(relativePath)).repository.reset();
+    }
+  }
+  if (root.current === current) dropListing(root);
+}
+
+function onRootEvent(root: SearchRoot, event: "rename" | "change", filename: string | null): void {
+  const { current } = root;
+  if (!current) return;
+  if (filename === null) {
+    dropListing(root);
+    return;
+  }
+  const name = filename.replace(/\\/g, "/");
+  const segments = name.split("/");
+  const last = segments[segments.length - 1];
+  // Edits leave every listing alone, except to the rules deciding what git lists
+  if (event !== "rename" && last !== ".gitignore") return;
+  // Git's own files are never listed; a `.git` coming or going makes a folder a repository or not
+  const gitSegment = segments.indexOf(".git");
+  if (gitSegment !== -1 && gitSegment < segments.length - 1) return;
+  // Nothing inside these folders is listed
+  if (segments.slice(0, -1).some((segment) => UNSEARCHED_FOLDERS.has(segment))) return;
+  if (!current.repositories) {
+    current.queued.push(name);
+    return;
+  }
+  const checking =
+    last === ".gitignore" || gitSegment !== -1
+      ? checkRulesChange(root, current, name, last === ".gitignore")
+      : checkEntryChange(root, current, name);
+  // Whatever went wrong, listing again is safer than keeping a stale listing
+  checking.catch(() => {
+    if (root.current === current) dropListing(root);
+  });
+}
+
+function openSearchRoot(key: string, directory: string): SearchRoot {
+  const root: SearchRoot = { watcher: null, current: null, lastSearched: Date.now() };
+  try {
+    const watcher = watch(directory, { recursive: true }, (event, filename) => onRootEvent(root, event, filename));
+    // A watcher that dies (folder removed) ends the root; the next search opens it again
+    watcher.on("error", () => closeSearchRoot(key, root));
+    // Only searches keep the plugin busy; the sweep closes an idle root
+    watcher.unref();
+    root.watcher = watcher;
+  } catch {
+    // Unwatchable folder; its listings expire on their own
+  }
+  sweepTimer ??= setInterval(() => {
+    const now = Date.now();
+    for (const [rootKey, searchRoot] of searchRoots) {
+      if (now - searchRoot.lastSearched > SEARCH_IDLE_MS) closeSearchRoot(rootKey, searchRoot);
+    }
+  }, SWEEP_INTERVAL_MS);
+  sweepTimer.unref();
+  return root;
+}
+
+/** The repositories a listing used, each with its ignore checker, longest prefix first */
+async function listedRepositories(directory: string, listing: Listing): Promise<ListedRepository[]> {
+  const repositories = await Promise.all(
+    listing.repositories.map(async (prefix): Promise<ListedRepository> => {
+      const folder = prefix ? path.join(directory, prefix) : directory;
+      // Only the root can sit below its repository's top level; nested ones were found by their `.git`
+      const topLevel = prefix ? folder : ((await findTopLevel(folder)) ?? folder);
+      const inner = path.relative(topLevel, folder).split(path.sep).join("/");
+      return { prefix, inner, ignores: acquireRepositoryIgnores(topLevel) };
+    }),
+  );
+  return repositories.sort((left, right) => right.prefix.length - left.prefix.length);
+}
+
+/** The root's listing, kept until an entry it could hold comes, goes, or moves */
+function cachedListing(directory: string): Promise<Listing> {
+  const key = process.platform === "win32" ? directory.toLowerCase() : directory;
+  let root = searchRoots.get(key);
+  if (!root) {
+    root = openSearchRoot(key, directory);
+    searchRoots.set(key, root);
+  }
+  root.lastSearched = Date.now();
+  if (root.current) return root.current.listing;
+  // The watcher runs before the listing starts, so nothing changing during it goes unseen
+  const current: RootListing = { listing: listTree(directory), repositories: null, queued: [] };
+  root.current = current;
+  const searchRoot = root;
   const forget = () => {
-    if (listings.get(key) === entry) listings.delete(key);
+    if (searchRoot.current === current) dropListing(searchRoot);
   };
-  // Freshness counts from when the listing is done, so a slow walk still serves the next keystroke
-  entry.listing.then(() => setTimeout(forget, LISTING_TTL_MS).unref(), forget);
-  return entry.listing;
+  current.listing
+    .then(async (listing) => {
+      if (searchRoot.current !== current) return;
+      if (!searchRoot.watcher) {
+        // Freshness counts from when the listing is done, so a slow walk still serves the next keystroke
+        setTimeout(forget, UNWATCHED_LISTING_TTL_MS).unref();
+        return;
+      }
+      const repositories = await listedRepositories(directory, listing);
+      if (searchRoot.current !== current) {
+        for (const repository of repositories) releaseRepositoryIgnores(repository.ignores);
+        return;
+      }
+      current.repositories = repositories;
+      for (const name of current.queued.splice(0)) onRootEvent(searchRoot, "rename", name);
+    })
+    .catch(forget);
+  return current.listing;
 }
 
 /** Drops cached listings; the tree's own changes call this, so the next search sees them */
 export function forgetSearchListings(): void {
-  listings.clear();
+  for (const root of searchRoots.values()) dropListing(root);
+}
+
+/** Closes every search watcher and drops every listing; the plugin's cleanup calls this */
+export function stopSearchWatches(): void {
+  for (const [key, root] of searchRoots) closeSearchRoot(key, root);
+  if (sweepTimer) clearInterval(sweepTimer);
+  sweepTimer = null;
 }
 
 function toEntry(relativePath: string, kind: "file" | "directory", matched: boolean): SearchEntry {

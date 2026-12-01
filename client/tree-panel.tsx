@@ -134,7 +134,8 @@ const ROW_ICON_SIZE = 14;
 const FILE_OPEN_SOURCE = "explorerFiles";
 /** Typing pauses this long before the filter searches */
 const FILTER_DELAY_MS = 200;
-// shortcut: a filter searches again on a timer instead of watching the folder, like the listings
+// A filter searches again on a timer, like the listings; the daemon keeps the folder's listing until
+// its watcher sees an entry the listing could hold come, go, or move, so most searches start no git
 const FILTER_REFRESH_INTERVAL_MS = 10_000;
 /** Filter matches in names: a translucent orange, like VS Code's */
 const FILTER_MATCH_STYLE = { backgroundColor: "rgba(234, 92, 0, 0.33)" };

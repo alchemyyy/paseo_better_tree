@@ -4,11 +4,15 @@ import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
-import { searchTree } from "./tree-search.ts";
+import { stopIgnoreCheckers } from "./ignore-checker.ts";
+import { searchListingsBuilt, searchTree, stopSearchWatches } from "./tree-search.ts";
 
 const temporaryRoots: string[] = [];
-after(() => {
-  for (const root of temporaryRoots) rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+after(async () => {
+  // Watchers and checkers keep the process alive and, on Windows, checkers lock their folders
+  stopSearchWatches();
+  await stopIgnoreCheckers();
+  for (const root of temporaryRoots) rmSync(root, { recursive: true, force: true, maxRetries: 10 });
 });
 
 /** A temporary folder holding `files` (relative paths, forward slashes) */
@@ -89,4 +93,30 @@ test("searchTree outside git applies the .gitignore of each repository it walks 
     entries: ["(notes)", "notes/main.md", "(tools)", "(tools/repo)", "tools/repo/main.rs"],
     matchCount: 2,
   });
+});
+
+test("searchTree keeps a listing until an entry it could hold comes or goes", async () => {
+  const root = createFolder(["app.ts", "build/.keep"]);
+  writeFileSync(path.join(root, ".gitignore"), "build/\n");
+  git(root, "init", "-q", "-b", "main");
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "initial");
+  assert.deepEqual((await shown(root, "ts")).entries, ["app.ts"]);
+  const built = searchListingsBuilt();
+  mkdirSync(path.join(root, "build", "out"));
+  writeFileSync(path.join(root, "build", "out", "bundle.ts"), "");
+  writeFileSync(path.join(root, "app.ts"), "edited\n");
+  // Real file events from the OS: proving none dropped the listing takes a wait past their delivery
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  assert.deepEqual((await shown(root, "ts")).entries, ["app.ts"]);
+  assert.equal(searchListingsBuilt(), built, "an ignored write or an edit dropped the listing");
+  writeFileSync(path.join(root, "fresh.ts"), "");
+  const deadline = Date.now() + 10_000;
+  let entries = (await shown(root, "ts")).entries;
+  while (!entries.includes("fresh.ts") && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    entries = (await shown(root, "ts")).entries;
+  }
+  assert.deepEqual(entries, ["app.ts", "fresh.ts"]);
+  assert.ok(searchListingsBuilt() > built);
 });

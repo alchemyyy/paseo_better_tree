@@ -4,9 +4,11 @@
 import { Platform } from "react-native";
 import type { DiffMode } from "../shared/diff-contracts";
 import { type DiffViewHandle, type EditorLook, mountDiffView } from "./diff-editor";
+import { GIT_REFRESH_MS, gitWatching, subscribeGitChanges, subscribeGitWatching, type WaitForChanges } from "./git-live";
 import { findPaneBridge } from "./host-bridge";
 import { closeOriginalSide, openOriginalSide } from "./split-panes";
 import { joinSplit } from "./split-sync";
+import { observeOnScreen } from "./web";
 
 interface DomNode {
   readonly isConnected: boolean;
@@ -34,7 +36,13 @@ interface ComputedStyle {
   fontSize: string;
   lineHeight: string;
 }
-declare const document: { body: DomNode; createElement(tag: string): DomNode; querySelectorAll(selector: string): ArrayLike<DomNode> };
+declare const document: {
+  body: DomNode;
+  /** "hidden" while the window is minimized or behind another tab */
+  readonly visibilityState: string;
+  createElement(tag: string): DomNode;
+  querySelectorAll(selector: string): ArrayLike<DomNode>;
+};
 declare const window: { getComputedStyle(element: DomNode): ComputedStyle };
 declare class MutationObserver {
   constructor(callback: () => void);
@@ -45,7 +53,6 @@ declare function requestAnimationFrame(callback: () => void): number;
 
 const BAR_SELECTOR = '[data-testid="file-panel-bar"]';
 const SELECT_MARKER = "data-better-tree-diff-mode";
-const REFRESH_INTERVAL_MS = 3000;
 const EDITOR_SEARCH_DEPTH = 8;
 const MODE_LABELS: Record<DiffMode, string> = {
   source: "Source",
@@ -56,6 +63,8 @@ const MODE_LABELS: Record<DiffMode, string> = {
 
 export interface SourceDiffSources {
   absolutePath: string;
+  /** The repository folder holding the file, whose change loop refreshes the diff */
+  topLevel: string | null;
   original: string | null;
   current: string | null;
 }
@@ -74,9 +83,8 @@ interface Augmented {
   handle: DiffViewHandle | null;
   sources: { original: string; current: string } | null;
   leaveSplit: (() => void) | null;
-  refreshTimer: ReturnType<typeof setInterval> | null;
-  /** A refresh load is in flight; ticks skip until it settles */
-  refreshing: boolean;
+  /** Stops following the file's repository for changes */
+  stopFollowing: (() => void) | null;
 }
 
 /** Last mode per file, so a tab that remounts (or reopens) keeps its view */
@@ -202,13 +210,81 @@ function showMessage(container: DomNode, text: string, color: string): void {
  */
 export function startSourceDiff(
   loadSources: (path: string, workspaceId: string) => Promise<SourceDiffSources>,
+  waitForChanges: WaitForChanges,
 ): () => void {
   if (Platform.OS !== "web") return () => {};
   const augmented = new Map<DomNode, Augmented>();
 
+  /**
+   * Agents edit files underneath; the change loop of the file's repository keeps the diff current
+   * while the toolbar is on screen (not in another workspace or a background tab), one load at a
+   * time. A repository the daemon cannot watch is polled instead, while the window shows.
+   */
+  const followChanges = (entry: Augmented, generation: number, repository: string): (() => void) => {
+    let refreshing = false;
+    let refreshAgain = false;
+    const refresh = () => {
+      if (generation !== entry.generation) return;
+      if (refreshing) {
+        refreshAgain = true;
+        return;
+      }
+      refreshing = true;
+      void loadSources(entry.path, entry.workspaceId)
+        .then((next) => {
+          if (generation !== entry.generation || next.current === null || next.original === null) return;
+          entry.sources = { original: next.original, current: next.current };
+          entry.handle?.setSources(next.original, next.current);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          refreshing = false;
+          if (!refreshAgain) return;
+          refreshAgain = false;
+          refresh();
+        });
+    };
+    let unsubscribe: (() => void) | null = null;
+    let hidden = false;
+    let fallbackTimer: ReturnType<typeof setInterval> | undefined;
+    const updateFallback = () => {
+      const polling = unsubscribe !== null && gitWatching(repository) === false;
+      if (polling && fallbackTimer === undefined) {
+        fallbackTimer = setInterval(() => {
+          if (document.visibilityState !== "hidden") refresh();
+        }, GIT_REFRESH_MS);
+      } else if (!polling && fallbackTimer !== undefined) {
+        clearInterval(fallbackTimer);
+        fallbackTimer = undefined;
+      }
+    };
+    const setOnScreen = (onScreen: boolean) => {
+      if (onScreen && !unsubscribe) {
+        unsubscribe = subscribeGitChanges(repository, waitForChanges, { onChange: refresh });
+        // Changes while it was hidden went unseen
+        if (hidden) refresh();
+      } else if (!onScreen) {
+        unsubscribe?.();
+        unsubscribe = null;
+        hidden = true;
+      }
+      updateFallback();
+    };
+    const stopWatchingListener = subscribeGitWatching(updateFallback);
+    const stopOnScreen = observeOnScreen(entry.bar, setOnScreen);
+    if (!stopOnScreen) setOnScreen(true);
+    return () => {
+      stopOnScreen?.();
+      stopWatchingListener();
+      unsubscribe?.();
+      unsubscribe = null;
+      clearInterval(fallbackTimer);
+    };
+  };
+
   const clearDiff = (entry: Augmented) => {
-    if (entry.refreshTimer) clearInterval(entry.refreshTimer);
-    entry.refreshTimer = null;
+    entry.stopFollowing?.();
+    entry.stopFollowing = null;
     entry.leaveSplit?.();
     entry.leaveSplit = null;
     entry.handle?.destroy();
@@ -278,22 +354,7 @@ export function startSourceDiff(
       entry.leaveSplit = joinSplit(entry.fileKey, "current", handle, () => entry.sources ?? { original: "", current: "" });
       openOriginalSide(entry.bar, entry.fileKey, sources.absolutePath);
     }
-    // Agents edit files underneath; keep the diff current while the toolbar is on screen (not in
-    // another workspace or a background tab), one load at a time
-    entry.refreshTimer = setInterval(() => {
-      if (entry.refreshing || entry.bar.getClientRects().length === 0) return;
-      entry.refreshing = true;
-      void loadSources(entry.path, entry.workspaceId)
-        .then((next) => {
-          if (generation !== entry.generation || next.current === null || next.original === null) return;
-          entry.sources = { original: next.original, current: next.current };
-          entry.handle?.setSources(next.original, next.current);
-        })
-        .catch(() => undefined)
-        .finally(() => {
-          entry.refreshing = false;
-        });
-    }, REFRESH_INTERVAL_MS);
+    if (sources.topLevel) entry.stopFollowing = followChanges(entry, generation, sources.topLevel);
   };
 
   const attach = (bar: DomNode) => {
@@ -318,8 +379,7 @@ export function startSourceDiff(
       handle: null,
       sources: null,
       leaveSplit: null,
-      refreshTimer: null,
-      refreshing: false,
+      stopFollowing: null,
     };
     select.addEventListener("change", () => void setMode(entry, select.value as DiffMode));
     augmented.set(bar, entry);

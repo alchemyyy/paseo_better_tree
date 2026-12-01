@@ -4,6 +4,7 @@ import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { diffSourcesRpc } from "../shared/diff-contracts.ts";
 import { readGitObjects } from "./object-reader.ts";
+import { findTopLevel } from "./tree.ts";
 
 /** Files and blobs larger than this show no diff */
 export const MAX_TEXT_BYTES = 4 * 1024 * 1024;
@@ -31,29 +32,10 @@ async function readCurrent(filePath: string): Promise<string | null> {
   }
 }
 
-/** The nearest directory holding a `.git` entry: a directory, or a file in linked worktrees and submodules */
-async function findTopLevel(directory: string): Promise<string | null> {
-  let current = directory;
-  for (;;) {
-    try {
-      await stat(path.join(current, ".git"));
-      return current;
-    } catch {
-      // Not here; try the parent
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-/** HEAD's text for the file: "" when the repository does not track it yet, null outside one */
-async function readOriginal(filePath: string): Promise<string | null> {
-  const topLevel = await findTopLevel(path.dirname(filePath));
-  if (!topLevel) return null;
-  // cat-file reads `HEAD:<path>` relative to the top level, with forward slashes
-  const relative = path.relative(topLevel, filePath).split(path.sep).join("/");
+/** HEAD's text for the file at `relative` (forward slashes) in `topLevel`: "" when the repository does not track it yet */
+async function readOriginal(topLevel: string, relative: string): Promise<string | null> {
   try {
+    // cat-file reads `HEAD:<path>` relative to the top level
     const [object] = await readGitObjects(topLevel, [`HEAD:${relative}`], MAX_TEXT_BYTES);
     // Not in HEAD: a new or untracked file, or a repository without commits
     if (!object.found || object.type !== "blob") return "";
@@ -67,9 +49,13 @@ async function readOriginal(filePath: string): Promise<string | null> {
 
 /** Both sides of a file's diff against HEAD */
 export async function readDiffSources(absolutePath: string): Promise<RpcOutput<typeof diffSourcesRpc>> {
-  const [current, original] = await Promise.all([readCurrent(absolutePath), readOriginal(absolutePath)]);
+  const [current, topLevel] = await Promise.all([readCurrent(absolutePath), findTopLevel(path.dirname(absolutePath))]);
+  const original = topLevel
+    ? await readOriginal(topLevel, path.relative(topLevel, absolutePath).split(path.sep).join("/"))
+    : null;
   return {
     absolutePath,
+    topLevel,
     current: current === null ? null : normalizeLineEndings(current),
     original: original === null ? null : normalizeLineEndings(original),
   };

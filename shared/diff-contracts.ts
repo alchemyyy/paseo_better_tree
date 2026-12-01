@@ -15,6 +15,8 @@ export const diffSourcesRpc = defineRpc({
   }),
   output: z.object({
     absolutePath: z.string(),
+    /** The repository folder holding the file (its nearest folder with a `.git`), whose changes refresh the diff; null outside one */
+    topLevel: z.string().nullable(),
     /** Text on disk, null when deleted, binary, or too large */
     current: z.string().nullable(),
     /** Text at HEAD, "" for a new file, null outside a repository or for binary content */

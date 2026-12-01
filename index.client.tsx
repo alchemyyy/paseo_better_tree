@@ -11,6 +11,7 @@ import { startSourceDiff } from "./client/source-diff";
 import { startTabLabels } from "./client/tab-labels";
 import { currentPluginId } from "./client/split-panes";
 import { diffSourcesRpc } from "./shared/diff-contracts";
+import { gitChangesRpc } from "./shared/git-contracts";
 import { COMMIT_PANEL_IDS, DIFF_PANEL_IDS, GIT_PANEL_ID, TREE_PANEL_ID, TREE_VIEW_PANEL_IDS } from "./client/panel-ids";
 import { PreferencesScreen } from "./client/preferences-screen";
 import { createTreePanel } from "./client/tree-panel";
@@ -54,7 +55,10 @@ export default function contribute(client: PluginClientContext) {
   // Diff tabs show their file and commit tabs their subject instead of a fixed title
   const stopTabLabels = startTabLabels(currentPluginId);
   // Source / Unified diff / Changes only / Split diff in Paseo's own file editor toolbar
-  const stopSourceDiff = startSourceDiff((path, workspaceId) => client.rpc(diffSourcesRpc, { path, workspaceId }));
+  const stopSourceDiff = startSourceDiff(
+    (path, workspaceId) => client.rpc(diffSourcesRpc, { path, workspaceId }),
+    (input) => client.rpc(gitChangesRpc, input),
+  );
   return () => {
     stopStockViews();
     stopSourceDiff();

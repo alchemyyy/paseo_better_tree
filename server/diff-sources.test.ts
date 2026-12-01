@@ -45,21 +45,31 @@ test("readDiffSources compares a modified file on disk with HEAD, normalizing CR
   const root = createRepository({ "a.txt": "one\ntwo\n" });
   const filePath = path.join(root, "a.txt");
   writeFileSync(filePath, "one\r\nthree\r\n");
-  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, original: "one\ntwo\n", current: "one\nthree\n" });
+  assert.deepEqual(await readDiffSources(filePath), {
+    absolutePath: filePath,
+    topLevel: root,
+    original: "one\ntwo\n",
+    current: "one\nthree\n",
+  });
 });
 
 test("readDiffSources gives an untracked file an empty original", async () => {
   const root = createRepository({ "a.txt": "one\n" });
   const filePath = path.join(root, "new.txt");
   writeFileSync(filePath, "fresh\n");
-  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, original: "", current: "fresh\n" });
+  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, topLevel: root, original: "", current: "fresh\n" });
 });
 
 test("readDiffSources finds HEAD's text in a folder whose name has a space", async () => {
   const root = createRepository({ "a.txt": "top\n", "sub dir/note.txt": "nested\n" });
   const filePath = path.join(root, "sub dir", "note.txt");
   writeFileSync(filePath, "nested\nmore\n");
-  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, original: "nested\n", current: "nested\nmore\n" });
+  assert.deepEqual(await readDiffSources(filePath), {
+    absolutePath: filePath,
+    topLevel: root,
+    original: "nested\n",
+    current: "nested\nmore\n",
+  });
 });
 
 test("readDiffSources gives a repository without commits an empty original", async () => {
@@ -67,12 +77,12 @@ test("readDiffSources gives a repository without commits an empty original", asy
   git(root, "init", "--quiet");
   const filePath = path.join(root, "a.txt");
   writeFileSync(filePath, "first\n");
-  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, original: "", current: "first\n" });
+  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, topLevel: root, original: "", current: "first\n" });
 });
 
 test("readDiffSources has no original outside a repository", async () => {
   const root = createRoot();
   const filePath = path.join(root, "loose.txt");
   writeFileSync(filePath, "loose\n");
-  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, original: null, current: "loose\n" });
+  assert.deepEqual(await readDiffSources(filePath), { absolutePath: filePath, topLevel: null, original: null, current: "loose\n" });
 });

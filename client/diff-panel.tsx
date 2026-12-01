@@ -11,7 +11,7 @@ import { codemirror } from "./codemirror";
 import { DIFF_CONFIG } from "./diff-editor";
 import { DiffTabStateSchema } from "./diff-tabs";
 import { DiffLineView, lookFromTheme, ModeSelector, useMountedDiff } from "./diff-views";
-import { DIFF_REFRESH_MS } from "./git-live";
+import { DIFF_REFRESH_MS, gitRefetchInterval, useGitChangeRefresh } from "./git-live";
 import { useOnScreen } from "./on-screen";
 import { closeOriginalSide, openOriginalSide } from "./split-panes";
 import { joinPath } from "./tree-model";
@@ -48,17 +48,28 @@ export function DiffPanel(props: PluginWorkspacePanelProps) {
   return <RichDiffPanel {...props} />;
 }
 
-/** Polls the file and HEAD's copy while the tab is on screen; showing it again refetches stale sources */
-function useDiffSources(absolutePath: string | null, onScreen: boolean) {
+/**
+ * The file and HEAD's copy while the tab is on screen, refreshed by the change loop of the
+ * repository holding the file: `worktree` when the tab names it, else the one the sources name.
+ * A file in no repository polls instead. Showing the tab again refetches stale sources
+ */
+function useDiffSources(absolutePath: string | null, onScreen: boolean, worktree: string | null) {
   const loadSources = useRpc(diffSourcesRpc);
-  return useQuery({
+  // The repository may be known only once the sources load; the interval reads the latest render's
+  const followRef = useRef<{ repository: string | null; watching: boolean | null }>({ repository: worktree, watching: null });
+  const query = useQuery({
     queryKey: ["better-tree", "diff-sources", absolutePath],
     queryFn: () => loadSources({ path: absolutePath! }),
     enabled: absolutePath !== null && onScreen,
-    refetchInterval: DIFF_REFRESH_MS,
+    refetchInterval: () =>
+      followRef.current.repository === null ? DIFF_REFRESH_MS : gitRefetchInterval(followRef.current.watching),
     staleTime: DIFF_REFRESH_MS,
     retry: 1,
   });
+  const repository = worktree ?? query.data?.topLevel ?? null;
+  const watching = useGitChangeRefresh(onScreen ? repository : null);
+  followRef.current = { repository, watching };
+  return query;
 }
 
 function sourcesMessage(
@@ -77,7 +88,7 @@ function RichDiffPanel({ theme, tab }: PluginWorkspacePanelProps) {
   const mode: RichMode = spec?.mode ?? "unified";
   // On the outer view: the host is hidden while the sources load
   const rootRef = useRef<View>(null);
-  const query = useDiffSources(absolutePath, useOnScreen(rootRef));
+  const query = useDiffSources(absolutePath, useOnScreen(rootRef), spec?.worktree || null);
   const look = useMemo(() => lookFromTheme(theme), [theme]);
   const hostRef = useRef<View>(null);
   const pairKey = absolutePath ? `diff|${absolutePath}` : null;
@@ -138,7 +149,7 @@ function RichDiffPanel({ theme, tab }: PluginWorkspacePanelProps) {
 
 function OriginalSidePanel({ theme, path, pairKey }: PluginWorkspacePanelProps & { path: string; pairKey: string }) {
   const rootRef = useRef<View>(null);
-  const query = useDiffSources(path, useOnScreen(rootRef));
+  const query = useDiffSources(path, useOnScreen(rootRef), null);
   const look = useMemo(() => lookFromTheme(theme), [theme]);
   const hostRef = useRef<View>(null);
   useMountedDiff(hostRef, query.data, basename(path), "original", look, pairKey);
@@ -186,15 +197,19 @@ function countChangedLines(original: string, current: string): { additions: numb
   return { additions, deletions };
 }
 
-/** Line-by-line unified diff for native, where the CodeMirror view cannot run */
+/** Line-by-line unified diff for native, where the CodeMirror view cannot run; the worktree's change loop refreshes it */
 function LegacyDiffPanel({ theme, tab }: PluginWorkspacePanelProps) {
   const [spec] = useTabState(tab, NullableDiffStateSchema, null);
   const loadDiff = useRpc(gitDiffRpc);
+  const rootRef = useRef<View>(null);
+  const onScreen = useOnScreen(rootRef);
+  const watching = useGitChangeRefresh(onScreen ? spec?.worktree || null : null);
   const diff = useQuery({
     queryKey: ["better-tree", "git", "diff", spec?.worktree, spec?.path],
     queryFn: () => loadDiff({ worktree: spec!.worktree, path: spec!.path }),
-    enabled: spec !== null,
-    refetchInterval: DIFF_REFRESH_MS,
+    enabled: spec !== null && onScreen,
+    refetchInterval: gitRefetchInterval(watching),
+    refetchIntervalInBackground: false,
   });
   const lines = useMemo(() => parseUnifiedDiff(diff.data?.diff ?? ""), [diff.data?.diff]);
   const totals = useMemo(() => {
@@ -233,7 +248,7 @@ function LegacyDiffPanel({ theme, tab }: PluginWorkspacePanelProps) {
   }
 
   return (
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <View ref={rootRef} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       {spec ? (
         <View
           style={{

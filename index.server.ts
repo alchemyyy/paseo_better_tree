@@ -54,6 +54,7 @@ import { diffSourcesRpc } from "./shared/diff-contracts";
 import { diffSources } from "./server/diff-sources";
 import { stopGitWatches, waitForChanges } from "./server/git-watch";
 import { stopGitProcesses } from "./server/git-process";
+import { stopIgnoreCheckers } from "./server/ignore-checker";
 import { stopGitObjectReaders } from "./server/object-reader";
 import { moveEntry } from "./server/move";
 import { copyEntry, createEntry, renameEntry } from "./server/entry-ops";
@@ -64,7 +65,7 @@ import { openTerminal } from "./server/terminal";
 import { fileIcon } from "./server/file-icons";
 import { listRepositories } from "./server/repositories";
 import { listDirectory } from "./server/tree";
-import { forgetSearchListings, searchTree } from "./server/tree-search";
+import { forgetSearchListings, searchTree, stopSearchWatches } from "./server/tree-search";
 
 /** A handler that changes files, after which cached search listings are stale */
 function changingFiles<Input, Output>(handler: (input: Input) => Promise<Output>): (input: Input) => Promise<Output> {
@@ -111,8 +112,9 @@ export default function contribute(server: PluginServerContext) {
   server.handle(diffSourcesRpc, diffSources);
   return () => {
     stopGitWatches();
+    stopSearchWatches();
     stopGitProcesses();
-    // The readers' git processes exit before the plugin process does
-    return stopGitObjectReaders();
+    // The readers' and checkers' git processes exit before the plugin process does
+    return Promise.all([stopGitObjectReaders(), stopIgnoreCheckers()]).then(() => undefined);
   };
 }

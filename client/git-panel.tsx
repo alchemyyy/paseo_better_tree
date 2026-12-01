@@ -66,7 +66,7 @@ import { useExclusivePane } from "./exclusive-pane";
 import { revealInTree, useStockViews } from "./stock-views";
 import { REPOSITORY_COLOR, STAGED_COLOR, TRACKED_COLOR, UNTRACKED_COLOR } from "./git-colors";
 import { DEFAULT_GIT_TAB_STATE, type FileFilter, GitTabStateSchema, type GitTabState } from "./git-focus";
-import { DIFF_REFRESH_MS, GIT_QUERY_KEY, GIT_REFRESH_MS, GIT_STALE_MS, useGitChangeRefresh } from "./git-live";
+import { DIFF_REFRESH_MS, GIT_QUERY_KEY, GIT_STALE_MS, gitRefetchInterval, useGitChangeLoops } from "./git-live";
 import { formatRelativeTime } from "./git-model";
 import { useStaging } from "./git-staging";
 import { findPaneBridge } from "./host-bridge";
@@ -81,9 +81,10 @@ import { useMainTreeRoot } from "./tree-views";
 import { attachGitRowContextMenu, gitRowDataProps } from "./web";
 
 const CLOCK_TICK_MS = 30_000;
-// Other worktrees' totals only change when they are worked on elsewhere, so they poll slowly
-const SUMMARY_REFRESH_MS = 60_000;
-// The repositories search walks the root folder
+// Other worktrees' totals change only when they are worked on, which their change loops report;
+// a panel shown again within this time keeps them
+const SUMMARY_STALE_MS = 60_000;
+// The repositories search walks the root folder without git; a new repository inside it shows within this time
 const REPOSITORIES_REFRESH_MS = 5 * 60_000;
 const REPOSITORIES_STALE_MS = 60_000;
 // A pointer resting this long on a changed file loads its diff before the click
@@ -191,13 +192,16 @@ export function GitPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps)
 
   /** The folder whose repository shows: a focused repository, else the tree's root folder */
   const shownFolder = focusedRepository ?? treeRoot;
+  // The worktree list belongs to the selected worktree, known only after it loads; the interval
+  // reads that worktree's watching state from the latest render
+  const selectedWatchingRef = useRef<boolean | null>(null);
   // Two quick git calls; the sections show as soon as they answer and fill in as their own queries do
   const worktrees = useQuery({
     queryKey: [...GIT_QUERY_KEY, "worktrees", shownFolder],
     queryFn: () => loadWorktrees({ root: shownFolder ?? "" }),
     enabled: typeof shownFolder === "string" && onScreen,
-    refetchInterval: GIT_REFRESH_MS,
-    refetchIntervalInBackground: true,
+    refetchInterval: () => gitRefetchInterval(selectedWatchingRef.current),
+    refetchIntervalInBackground: false,
     staleTime: GIT_STALE_MS,
     retry: 1,
   });
@@ -219,12 +223,19 @@ export function GitPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps)
     null;
   const selectedPath = selected?.path ?? null;
 
+  // The change loops of every listed worktree refresh the panel: the selected one's changes,
+  // history, and branches, and each row's totals
+  const summaryPaths = worktreeList.filter((worktree) => !worktree.missing).map((worktree) => worktree.path);
+  const watching = useGitChangeLoops(onScreen ? summaryPaths : []);
+  const selectedWatching = selectedPath ? (watching.get(selectedPath) ?? null) : null;
+  selectedWatchingRef.current = selectedWatching;
+
   const status = useQuery({
     queryKey: [...GIT_QUERY_KEY, "status", selectedPath],
     queryFn: () => loadStatus({ worktree: selectedPath ?? "" }),
     enabled: selectedPath !== null && onScreen,
-    refetchInterval: GIT_REFRESH_MS,
-    refetchIntervalInBackground: true,
+    refetchInterval: gitRefetchInterval(selectedWatching),
+    refetchIntervalInBackground: false,
     staleTime: GIT_STALE_MS,
     retry: 1,
   });
@@ -232,8 +243,8 @@ export function GitPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps)
     queryKey: [...GIT_QUERY_KEY, "log", selectedPath],
     queryFn: () => loadLog({ worktree: selectedPath ?? "" }),
     enabled: selectedPath !== null && onScreen,
-    refetchInterval: GIT_REFRESH_MS,
-    refetchIntervalInBackground: true,
+    refetchInterval: gitRefetchInterval(selectedWatching),
+    refetchIntervalInBackground: false,
     staleTime: GIT_STALE_MS,
     retry: 1,
   });
@@ -242,15 +253,14 @@ export function GitPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps)
   }, [selectedPath, status.data]);
 
   // A worktree row's totals cost a status of their own, so they load after the changes list
-  const summaryPaths = worktreeList.filter((worktree) => !worktree.missing).map((worktree) => worktree.path);
   const summaryResults = useQueries({
     queries: summaryPaths.map((worktree) => ({
       queryKey: [...GIT_QUERY_KEY, "summary", worktree],
       queryFn: () => loadSummary({ worktree }),
       enabled: (status.data !== undefined || status.isError) && onScreen,
-      refetchInterval: SUMMARY_REFRESH_MS,
+      refetchInterval: gitRefetchInterval(watching.get(worktree) ?? null),
       refetchIntervalInBackground: false,
-      staleTime: SUMMARY_REFRESH_MS,
+      staleTime: SUMMARY_STALE_MS,
       retry: 1,
     })),
   });
@@ -278,8 +288,6 @@ export function GitPanel({ workspaceId, theme, tab }: PluginWorkspacePanelProps)
     () => queryClient.invalidateQueries({ queryKey: GIT_QUERY_KEY }),
     [queryClient],
   );
-
-  useGitChangeRefresh(onScreen ? selectedPath : null);
 
   const openDiff = useCallback(
     (file: GitFile) => {

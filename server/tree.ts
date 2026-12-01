@@ -32,6 +32,17 @@ export function isRepositoryFolder(directory: string): Promise<boolean> {
   );
 }
 
+/** The nearest folder at or above `directory` holding a `.git` entry: a folder, or a file in linked worktrees and submodules */
+export async function findTopLevel(directory: string): Promise<string | null> {
+  let current = directory;
+  for (;;) {
+    if (await isRepositoryFolder(current)) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
 /** Lists one directory level, directories first, then natural name order */
 export async function listDirectory({
   root,

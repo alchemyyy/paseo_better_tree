@@ -187,6 +187,8 @@ export const gitChangesRpc = defineRpc({
     version: z.number(),
     /** The version at which HEAD, a branch, or another ref last changed; older than the version last seen means only files changed */
     refsVersion: z.number(),
+    /** False when the daemon could not watch the worktree, so changes go unreported and callers poll on their own */
+    watching: z.boolean(),
   }),
 });
 
